@@ -1,8 +1,35 @@
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee87975239 100644
+index b23a0e640c875ff7914dfe6d0874d691b7986fc5..a2a9d0d946cedeec47442cd36d1d5169d167493a 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
-@@ -333,6 +333,326 @@ impl Grants {
+@@ -99,6 +99,9 @@ pub(crate) const STORAGE_TEXELS_BINDING: u32 = 6;
+ 
+ /// The elements of the sampled-texture array: the textures' and their second elements'.
+ pub(crate) const SAMPLED_ELEMENTS: u32 = 2 * TEXTURES;
++/// Extra elements past [`TEXTURES`] in set 2's second-plane array for alpha-plane shadows on
++/// devices without `VK_EXT_attachment_feedback_loop_layout`.
++pub(crate) const PLANE_SHADOWS: u32 = 1024;
+ 
+ /// The element list of an index's every element at its array's default.
+ const DEFAULTS: [(usize, Option<vk::Sampler>); SAMPLER_ARRAYS as usize] =
+@@ -247,6 +250,8 @@ pub(crate) struct Grants {
+     /// The first elements of the storage-texture array's runs of level elements no texture holds,
+     /// the lowest last.
+     runs: Vec<u32>,
++    /// Free shadow-plane slots past [`TEXTURES`] in set 2, the lowest last.
++    plane_shadows: Vec<u32>,
+ }
+ 
+ impl Grants {
+@@ -260,6 +265,7 @@ impl Grants {
+                 .step_by(LEVEL_RUN as usize)
+                 .rev()
+                 .collect(),
++            plane_shadows: (TEXTURES..TEXTURES + PLANE_SHADOWS).rev().collect(),
+         }
+     }
+ 
+@@ -333,6 +339,326 @@ impl Grants {
      }
  }
  
@@ -329,7 +356,17 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
  /// Set 1, its layouts, its default samplers, and the grants of its indices.
  pub(crate) struct Arrays {
      /// Set 0's layout: empty, or, on a device that binds a kernel's buffer arguments
-@@ -360,6 +680,8 @@ pub(crate) struct Arrays {
+@@ -347,6 +673,9 @@ pub(crate) struct Arrays {
+     /// Set 2's layout, the second-plane array's, where the device's limits hold it
+     /// (`DeviceProfile::second_planes`).
+     planes_layout: Option<vk::DescriptorSetLayout>,
++    /// Number of sampled-image elements in set 2's second-plane array (`TEXTURES`, or
++    /// `TEXTURES + PLANE_SHADOWS` without the attachment feedback loop when supported).
++    plane_elements: u32,
+     /// Set 3's layout, the input attachments' ([`with_inputs_layout`]), and the layout of set 2 in
+     /// a pipeline that reads it: set 2's where the device holds it, else an empty one. Made on a
+     /// device without the attachment feedback loop (`crate::render_pass`), which reads a colour
+@@ -360,6 +689,8 @@ pub(crate) struct Arrays {
      pub(crate) plain: vk::Sampler,
      /// The default sampler of the comparison array.
      pub(crate) compare: vk::Sampler,
@@ -338,7 +375,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
      pub(crate) grants: Mutex<Grants>,
      /// The sampler each sampler array's element at each index holds, plain, comparison and
      /// integer texture, as last written: a default, or a sampler the index's owner holds, so a
-@@ -383,10 +705,11 @@ impl Arrays {
+@@ -383,10 +714,11 @@ impl Arrays {
          device: &ash::Device,
          counters: &Counters,
          (buffers, planes, inputs): (bool, bool, bool),
@@ -351,7 +388,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
          if arrays.is_err() {
              // SAFETY: nothing else holds what was made.
              unsafe { made.destroy(device, counters) };
-@@ -394,6 +717,21 @@ impl Arrays {
+@@ -394,6 +726,21 @@ impl Arrays {
          arrays
      }
  
@@ -373,16 +410,18 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
      /// Set 1, which each command buffer binds once, before its first pipeline.
      pub(crate) fn set(&self) -> vk::DescriptorSet {
          self.set
-@@ -459,7 +797,7 @@ impl Arrays {
+@@ -459,7 +806,9 @@ impl Arrays {
              return Ok(Some(set));
          }
          // SAFETY: the caller's contract; the layout is the device's.
 -        let (pool, set) = unsafe { make_plane_set(device, layout) }?;
-+        let (pool, set) = unsafe { make_plane_set(device, layout, self.null_sampled()) }?;
++        let (pool, set) = unsafe {
++            make_plane_set_of(device, layout, self.plane_elements, self.null_sampled())
++        }?;
          counters.rise(Gauge::SecondPlaneSets);
          *planes = Some((pool, set));
          Ok(Some(set))
-@@ -608,6 +946,8 @@ impl Arrays {
+@@ -608,6 +957,8 @@ impl Arrays {
      /// The grants' lock is held by a placement or a vacating of the index, and each view is live
      /// and of the device whenever work uses it.
      unsafe fn write_texels(&self, device: &ash::Device, index: u32, views: [vk::BufferView; 2]) {
@@ -391,7 +430,60 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
          let (uniform, storage) = ([views[0]], [views[1]]);
          let writes = [
              texel_write(
-@@ -699,7 +1039,14 @@ impl Arrays {
+@@ -661,6 +1012,52 @@ impl Arrays {
+         }
+     }
+ 
++    /// Places a shadow view of an alpha plane in a free set-2 shadow slot past [`TEXTURES`] in
++    /// `SHADER_READ_ONLY_OPTIMAL` layout. Returns `Ok(None)` if set 2 has no shadow slots or all
++    /// slots are in use.
++    pub(crate) unsafe fn place_plane_shadow(
++        &self,
++        device: &ash::Device,
++        counters: &Counters,
++        view: vk::ImageView,
++    ) -> Result<Option<u32>, Error> {
++        if self.plane_elements <= TEXTURES {
++            return Ok(None);
++        }
++        let Some(set) = unsafe { self.plane_set_made(device, counters) }? else {
++            return Ok(None);
++        };
++        let mut grants = lock(&self.grants);
++        let Some(slot) = grants.plane_shadows.pop() else {
++            return Ok(None);
++        };
++        unsafe {
++            write_plane(
++                device,
++                set,
++                slot,
++                (view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
++            );
++        }
++        Ok(Some(slot))
++    }
++
++    /// Vacates a set-2 alpha-plane shadow slot and returns it to the free list.
++    pub(crate) unsafe fn vacate_plane_shadow(&self, device: &ash::Device, slot: u32) {
++        let mut grants = lock(&self.grants);
++        if let Some(set) = self.plane_set() {
++            unsafe {
++                write_plane(
++                    device,
++                    set,
++                    slot,
++                    (self.null_sampled(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
++                );
++            }
++        }
++        grants.plane_shadows.push(slot);
++    }
++
+     /// The texture of `owner` goes from `index`: where it still owns the index, the index is free
+     /// and its elements are null again (the second element too, where `second` says it may hold
+     /// one, and set 2's where set 2 is made), and the descriptor-slot gauge falls. A displaced
+@@ -699,7 +1096,14 @@ impl Arrays {
      unsafe fn null_plane(&self, device: &ash::Device, index: u32) {
          if let Some(set) = self.plane_set() {
              // SAFETY: the caller's contract; the set is the device's.
@@ -407,7 +499,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
          }
      }
  
-@@ -721,16 +1068,27 @@ impl Arrays {
+@@ -721,16 +1125,27 @@ impl Arrays {
          storage: Option<vk::ImageView>,
          second: Option<Sampled>,
      ) {
@@ -437,7 +529,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
              .image_layout(vk::ImageLayout::GENERAL)];
          if let Some(second) = second {
              // SAFETY: the caller's contract.
-@@ -765,6 +1123,11 @@ impl Arrays {
+@@ -765,6 +1180,11 @@ impl Arrays {
      ///
      /// As [`Arrays::write_texture`]'s, the grants' lock held for the index's owner.
      unsafe fn write_second(&self, device: &ash::Device, index: u32, (view, layout): Sampled) {
@@ -449,7 +541,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
          let second = [vk::DescriptorImageInfo::default()
              .image_view(view)
              .image_layout(layout)];
-@@ -998,8 +1361,14 @@ impl Arrays {
+@@ -998,8 +1418,14 @@ impl Arrays {
          if views.is_empty() {
              return;
          }
@@ -464,7 +556,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
                  vk::DescriptorImageInfo::default()
                      .image_view(view)
                      .image_layout(vk::ImageLayout::GENERAL)
-@@ -1085,6 +1454,7 @@ impl Arrays {
+@@ -1085,6 +1511,7 @@ impl Arrays {
              compare: Some(self.compare),
              planes_layout: self.planes_layout,
              inputs: self.inputs,
@@ -472,7 +564,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
          };
          // SAFETY: the caller's contract; destroying set 2's pool frees its set.
          unsafe {
-@@ -1108,6 +1478,7 @@ struct Made {
+@@ -1108,6 +1535,7 @@ struct Made {
      planes_layout: Option<vk::DescriptorSetLayout>,
      /// Set 3's layout and set 2's in a pipeline that reads it ([`Arrays`]'s `inputs`).
      inputs: Option<[vk::DescriptorSetLayout; 2]>,
@@ -480,7 +572,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
  }
  
  impl Made {
-@@ -1119,6 +1490,7 @@ impl Made {
+@@ -1119,6 +1547,7 @@ impl Made {
          device: &ash::Device,
          counters: &Counters,
          (buffers, planes, inputs): (bool, bool, bool),
@@ -488,7 +580,44 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
      ) -> Result<Arrays, Error> {
          let bindings = buffer_bindings();
          let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(if buffers {
-@@ -1246,8 +1618,11 @@ impl Made {
+@@ -1145,15 +1574,31 @@ impl Made {
+         self.layout = Some(layout);
+         // Set 2's layout where the device's limits hold the array and the device answers the
+         // layout supported; none otherwise, and the runtime makes no texture with a second plane.
++        // Without the attachment feedback loop (`inputs`), include extra shadow-plane slots past
++        // `TEXTURES` if the device supports the larger layout, falling back to `TEXTURES`.
++        let mut plane_elements = TEXTURES + if inputs { PLANE_SHADOWS } else { 0 };
+         if planes {
+             // SAFETY: the device is live, with the sampled-image update-after-bind feature (the
+             // floor's).
+             self.planes_layout = unsafe {
+-                with_planes_layout(|info| match supported(device, info, SECOND_PLANE_SET) {
+-                    Ok(()) => (device.create_descriptor_set_layout(info, None))
+-                        .map(Some)
+-                        .map_err(Error::vulkan("vkCreateDescriptorSetLayout")),
+-                    Err(_) => Ok(None),
++                with_planes_layout_of(plane_elements, |info| {
++                    match supported(device, info, SECOND_PLANE_SET) {
++                        Ok(()) => (device.create_descriptor_set_layout(info, None))
++                            .map(Some)
++                            .map_err(Error::vulkan("vkCreateDescriptorSetLayout")),
++                        Err(_) if plane_elements > TEXTURES => {
++                            plane_elements = TEXTURES;
++                            with_planes_layout_of(TEXTURES, |info| {
++                                match supported(device, info, SECOND_PLANE_SET) {
++                                    Ok(()) => (device.create_descriptor_set_layout(info, None))
++                                        .map(Some)
++                                        .map_err(Error::vulkan("vkCreateDescriptorSetLayout")),
++                                    Err(_) => Ok(None),
++                                }
++                            })
++                        }
++                        Err(_) => Ok(None),
++                    }
+                 })
+             }?;
+         }
+@@ -1246,18 +1691,23 @@ impl Made {
          self.plain = Some(plain);
          let compare = default(true)?;
          self.compare = Some(compare);
@@ -501,7 +630,11 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
          Ok(Arrays {
              first,
              layout,
-@@ -1258,6 +1633,7 @@ impl Made {
+             pool,
+             set,
+             planes_layout: self.planes_layout,
++            plane_elements,
+             inputs: self.inputs,
              planes: Mutex::new(None),
              plain,
              compare,
@@ -509,7 +642,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
              grants: Mutex::new(Grants::new()),
              samplers: Mutex::new(
                  vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
-@@ -1275,6 +1651,9 @@ impl Made {
+@@ -1275,6 +1725,9 @@ impl Made {
                  device.destroy_sampler(sampler, None);
                  counters.fall(Gauge::DeviceSamplers);
              }
@@ -519,26 +652,67 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
              if let Some(pool) = self.pool {
                  device.destroy_descriptor_pool(pool, None);
              }
-@@ -1415,6 +1794,7 @@ pub(crate) fn with_inputs_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
+@@ -1363,11 +1816,19 @@ pub(crate) unsafe fn supported(
+ /// Runs `f` with set 2's layout, the second-plane array's: binding 0, [`TEXTURES`] sampled images
+ /// at every stage, partially bound and updated after bind, also while work that uses the set is
+ /// pending, as set 1's arrays are.
++#[allow(dead_code)]
+ pub(crate) fn with_planes_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R) -> R {
++    with_planes_layout_of(TEXTURES, f)
++}
++
++pub(crate) fn with_planes_layout_of<R>(
++    count: u32,
++    f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R,
++) -> R {
+     let bindings = [vk::DescriptorSetLayoutBinding::default()
+         .binding(0)
+         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+-        .descriptor_count(TEXTURES)
++        .descriptor_count(count)
+         .stage_flags(vk::ShaderStageFlags::ALL)];
+     let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
+         | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+@@ -1412,13 +1873,24 @@ pub(crate) fn with_inputs_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
+ /// # Safety
+ ///
+ /// `layout` is `device`'s set 2 layout, and `nullDescriptor` is enabled.
++#[allow(dead_code)]
  pub(crate) unsafe fn make_plane_set(
      device: &ash::Device,
      layout: vk::DescriptorSetLayout,
 +    null_sampled: vk::ImageView,
++) -> Result<(vk::DescriptorPool, vk::DescriptorSet), Error> {
++    unsafe { make_plane_set_of(device, layout, TEXTURES, null_sampled) }
++}
++
++pub(crate) unsafe fn make_plane_set_of(
++    device: &ash::Device,
++    layout: vk::DescriptorSetLayout,
++    count: u32,
++    null_sampled: vk::ImageView,
  ) -> Result<(vk::DescriptorPool, vk::DescriptorSet), Error> {
      let sizes = [vk::DescriptorPoolSize {
          ty: vk::DescriptorType::SAMPLED_IMAGE,
-@@ -1445,8 +1825,8 @@ pub(crate) unsafe fn make_plane_set(
+-        descriptor_count: TEXTURES,
++        descriptor_count: count,
+     }];
+     let info = vk::DescriptorPoolCreateInfo::default()
+         .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+@@ -1445,9 +1917,9 @@ pub(crate) unsafe fn make_plane_set(
      };
      let nulls = vec![
          vk::DescriptorImageInfo::default()
 -            .image_view(NULL_PLANE.0)
 -            .image_layout(NULL_PLANE.1);
+-        TEXTURES as usize
 +            .image_view(null_sampled)
 +            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-         TEXTURES as usize
++        count as usize
      ];
      let writes = [write(set, 0, vk::DescriptorType::SAMPLED_IMAGE, &nulls)];
-@@ -1456,8 +1836,7 @@ pub(crate) unsafe fn make_plane_set(
+     // SAFETY: the set is new and no command buffer uses it; a null image view is a null
+@@ -1456,8 +1928,7 @@ pub(crate) unsafe fn make_plane_set(
      Ok((pool, set))
  }
  
@@ -548,7 +722,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
  ///
  /// # Safety
  ///
-@@ -1479,12 +1858,6 @@ unsafe fn write_plane(
+@@ -1479,12 +1950,6 @@ unsafe fn write_plane(
      unsafe { device.update_descriptor_sets(&[write], &[]) };
  }
  
@@ -561,7 +735,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..330cf01768fed61a68f5ff1ca784c0ee
  /// The elements of each binding of set 1's layout, by [`BINDINGS`]: theirs, the sampled-texture
  /// array's [`SAMPLED_ELEMENTS`], the storage-texture array's level elements past its textures,
  /// each sampler array's [`SAMPLER_ELEMENTS`], its variant elements past the [`SAMPLERS`] a
-@@ -1513,21 +1886,28 @@ unsafe fn fill(
+@@ -1513,21 +1978,28 @@ unsafe fn fill(
      set: vk::DescriptorSet,
      plain: vk::Sampler,
      compare: vk::Sampler,
@@ -1161,6 +1335,29 @@ index 501fde870372321329312c40629048a296b9b5f9..4fb4d3c6ccb331f61b6eeb84f18b4cc4
      let pipeline = made.map_err(|(_, result)| Error::Vulkan { call, result })?[0];
      core.counters.count(Metric::PipelinesCreated);
      core.counters.rise(Gauge::Pipelines);
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index c4d9ea70a0e741dade1cb02a7a3a3fe0f59643c2..fd50be79b089cd5fe5899a3534094c63eb05fc38 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -95,6 +95,8 @@ pub(crate) enum Free {
+     /// A dropped texture's view of its alpha plane over a surface, its element of set 2
+     /// (`crate::texture`'s `Planes`).
+     PlaneView(vk::ImageView),
++    /// A dropped texture's alpha-plane shadow slot past `TEXTURES` in set 2.
++    PlaneShadowSlot(u32),
+     /// A released texture's run of set 1's level elements, by its first element
+     /// (`Arrays::vacate_levels`).
+     LevelElements(u32),
+@@ -312,6 +314,9 @@ pub(crate) fn free(core: &Core, object: Free) {
+         // SAFETY: no pending work uses it: every command buffer that read through it held its
+         // texture until it retired, and its element of set 2 is null or another texture's.
+         Free::PlaneView(view) => unsafe { device.destroy_image_view(view, None) },
++        // SAFETY: no pending work reads the slot: every command buffer that read through it held
++        // its texture until it retired.
++        Free::PlaneShadowSlot(slot) => unsafe { (core.arrays).vacate_plane_shadow(device, slot) },
+         // SAFETY: no pending work reads the run: every command buffer that bound the texture held
+         // it until it retired, and no resource ID reaches the run.
+         Free::LevelElements(first) => unsafe {
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
 index 63b1cdd6a74d4c71449f439f00995abbffec951f..655b666da34542a19911363e83e7342b537d774f 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
@@ -1220,10 +1417,28 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..655b666da34542a19911363e83e7342b
          module,
          entry,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 61b0456130da71e8dff08825e847f6be9ac3fb5e..ddb1dc695735504ad8f4568378fd85aa5dc9e3a1 100644
+index 61b0456130da71e8dff08825e847f6be9ac3fb5e..027cb871e61f14b3a4f920e66e854e8007b2bca6 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -2397,7 +2397,12 @@ impl RenderCommandEncoder {
+@@ -278,6 +278,8 @@ struct Move {
+ struct Shadowed {
+     /// Its textures' hazard id.
+     hazard: u32,
++    /// Whether this entry shadows the texture's alpha plane (`Pass::planes`) rather than its main image.
++    plane: bool,
+     image: vk::Image,
+     shadow: vk::Image,
+     aspects: vk::ImageAspectFlags,
+@@ -539,6 +541,8 @@ struct ShadowRead {
+     /// there, or a colour attachment it fetches; else of every level and layer the texture
+     /// reaches.
+     own_pixel: bool,
++    /// Read the texture's alpha plane shadow rather than its main color plane shadow.
++    plane: bool,
+ }
+ 
+ fn vertex_range(
+@@ -2397,7 +2401,12 @@ impl RenderCommandEncoder {
      /// Err: as [`set_viewport`](Self::set_viewport) for any of them, the encoder's viewports
      /// unchanged; [`Gap::Draw`] of [`DrawKind::Viewports`] for none or more than 16.
      pub fn set_viewports(&mut self, viewports: &[Viewport]) -> Result<(), Error> {
@@ -1237,7 +1452,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..ddb1dc695735504ad8f4568378fd85aa
              return Err(Error::Unsupported(Gap::Draw {
                  kind: DrawKind::Viewports,
              }));
-@@ -2417,7 +2422,12 @@ impl RenderCommandEncoder {
+@@ -2417,7 +2426,12 @@ impl RenderCommandEncoder {
      ///
      /// Err: [`Gap::Draw`] of [`DrawKind::Viewports`] for none or more than 16.
      pub fn set_scissor_rects(&mut self, rects: &[ScissorRect]) -> Result<(), Error> {
@@ -1251,6 +1466,150 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..ddb1dc695735504ad8f4568378fd85aa
              return Err(Error::Unsupported(Gap::Draw {
                  kind: DrawKind::Viewports,
              }));
+@@ -2671,33 +2685,50 @@ impl RenderCommandEncoder {
+     fn shadow_copies(&mut self, reads: &[ShadowRead]) -> Result<(), Error> {
+         // Every shadow first: a failure leaves what each holds as it was.
+         let mut places = Vec::with_capacity(reads.len());
+-        for ShadowRead { texture, .. } in reads {
+-            let Some(shadow) = texture.shadow()? else {
++        for ShadowRead { texture, plane, .. } in reads {
++            let shadow = if *plane {
++                texture.plane_shadow()?.map(|(image, _)| image)
++            } else {
++                texture.shadow()?
++            };
++            let Some(shadow) = shadow else {
+                 return Err(Error::Unsupported(Gap::Draw {
+                     kind: DrawKind::AttachmentRead,
+                 }));
+             };
+             let hazard = texture.hazard_id();
+-            let known = (self.shadowed.iter()).position(|s| s.hazard == hazard);
++            let known = (self.shadowed.iter()).position(|s| s.hazard == hazard && s.plane == *plane);
+             let place = match known {
+                 Some(place) => place,
+                 None => {
+-                    let target = (self.pass.targets())
+-                        .find(|t| t.texture.hazard_id() == hazard)
+-                        .expect("an attachment a draw reads is one of its pass's");
++                    let target = if *plane {
++                        (self.pass.planes.iter())
++                            .find(|t| t.texture.hazard_id() == hazard)
++                            .expect("an alpha plane a draw reads is one of its pass's")
++                    } else {
++                        (self.pass.targets())
++                            .find(|t| t.texture.hazard_id() == hazard)
++                            .expect("an attachment a draw reads is one of its pass's")
++                    };
+                     let a = &target.attachment;
+-                    let same = texture.shadow_format() == Some(a.format);
+-                    let resolved = self.pass.resolving
++                    let same = if *plane {
++                        texture.plane_shadow_format() == Some(a.format)
++                    } else {
++                        texture.shadow_format() == Some(a.format)
++                    };
++                    let resolved = !*plane
++                        && self.pass.resolving
+                         && (self.pass.resolves()).any(|r| r.attachment.image == a.image);
+                     self.shadowed.push(Shadowed {
+                         hazard,
++                        plane: *plane,
+                         image: a.image,
+                         shadow,
+                         aspects: a.aspects,
+                         rendered: (a.level, a.layer),
+                         layout: target.layout,
+                         home: a.home,
+-                        texel: target.texture.texel_bytes(),
++                        texel: if *plane { 1 } else { target.texture.texel_bytes() },
+                         held: Held::default(),
+                         cleared: target.clear_color().filter(|_| same),
+                         resolved,
+@@ -4536,6 +4567,7 @@ impl RenderCommandEncoder {
+                     texture: texture.clone(),
+                     areas: texture.read_areas(own),
+                     own_pixel: own.is_some(),
++                    plane: false,
+                 });
+                 found.shadow_slots.push((table, slot));
+                 continue;
+@@ -4612,14 +4644,22 @@ impl RenderCommandEncoder {
+             if !readable {
+                 return fetched();
+             }
+-            // Its alpha plane, read through its set-2 element, which holds the plane at home in
+-            // the feedback layout, the layout the pass renders it in: where the device's image
+-            // format query made the plane so (`Plan::plane_loop`).
++            // Its alpha plane, read through its set-2 element: in the feedback layout where the
++            // device has the attachment feedback loop, or through its shadow copy in set 2's
++            // shadow-plane slots otherwise.
++            let mut plane_shadow = false;
+             if draws.planes_fetched.binary_search(&color).is_ok() {
+-                let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+                 let plane = (self.pass.planes.iter()).find(|p| p.texture.hazard_id() == hazard);
+-                if !texture.looped() || plane.is_none_or(|p| p.layout != looped) {
+-                    return fetched();
++                if texture.looped() {
++                    let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
++                    if plane.is_none_or(|p| p.layout != looped) {
++                        return fetched();
++                    }
++                } else {
++                    if plane.is_none() {
++                        return fetched();
++                    }
++                    plane_shadow = true;
+                 }
+             }
+             if !texture.looped() {
+@@ -4627,7 +4667,16 @@ impl RenderCommandEncoder {
+                     texture: TextureObject::object(texture).clone(),
+                     areas: texture.read_areas(Some(drawn)),
+                     own_pixel: true,
++                    plane: false,
+                 });
++                if plane_shadow {
++                    found.shadow_reads.push(ShadowRead {
++                        texture: TextureObject::object(texture).clone(),
++                        areas: texture.read_areas(Some(drawn)),
++                        own_pixel: true,
++                        plane: true,
++                    });
++                }
+                 continue;
+             }
+             found.reads = true;
+@@ -4884,7 +4933,7 @@ impl RenderCommandEncoder {
+             let held = |read: &ShadowRead| {
+                 let hazard = read.texture.hazard_id();
+                 (self.shadowed.iter())
+-                    .find(|s| s.hazard == hazard)
++                    .find(|s| s.hazard == hazard && s.plane == read.plane)
+                     .map_or_else(
+                         || Held::default().holds(&read.areas),
+                         |s| s.held.holds(&read.areas),
+@@ -5506,13 +5555,17 @@ fn fill_push(
+                 };
+                 bytes[at..at + 4].copy_from_slice(&index.to_le_bytes());
+             }
+-            // The pass's attachment's texture's own index, whose set-2 element is its alpha
+-            // plane, which the draw's attachment reads checked (`attachment_reads`).
++            // The pass's attachment's alpha plane element in set 2: its own texture index in the
++            // feedback layout where looped, or its set-2 shadow slot past `TEXTURES` otherwise.
+             FieldValue::FetchedPlane(color) => {
+                 let index = (pass.colors.get(color as usize))
+                     .and_then(Option::as_ref)
+                     .map_or(0, |target| {
+-                        TextureObject::gpu_resource_id(&target.texture).index
++                        if target.texture.looped() {
++                            TextureObject::gpu_resource_id(&target.texture).index
++                        } else {
++                            target.texture.plane_shadow_index().unwrap_or(0)
++                        }
+                     });
+                 bytes[at..at + 4].copy_from_slice(&index.to_le_bytes());
+             }
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
 index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fba000e345 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
@@ -1266,7 +1625,7 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fb
      }
  
 diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
-index ecc34d18a14bea646f2938679f31ec18086e1222..d8b732cf6c53a4715e7316006c4fa480f2f3c813 100644
+index ecc34d18a14bea646f2938679f31ec18086e1222..0cbbfcc7853353fdbf5b71a347c737b61fb9359a 100644
 --- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
 @@ -274,7 +274,7 @@ mod on_device {
@@ -1278,6 +1637,15 @@ index ecc34d18a14bea646f2938679f31ec18086e1222..d8b732cf6c53a4715e7316006c4fa480
                  .unwrap_or_else(|error| panic!("{name}: a second set 1: {error}"));
              let micros = start.elapsed().as_micros();
              assert_eq!(counters.gauges().device_samplers, 4, "{name}");
+@@ -381,7 +381,7 @@ mod on_device {
+             for run in grown.iter_mut() {
+                 let before = memory_in_use(&instance, physical.raw());
+                 // SAFETY: the device is live, with `nullDescriptor`, and the layout is its set 2's.
+-                let (pool, _) = unsafe { make_plane_set(&core.device, layout) }
++                let (pool, _) = unsafe { make_plane_set(&core.device, layout, vk::ImageView::null()) }
+                     .unwrap_or_else(|error| panic!("{name}: set 2: {error}"));
+                 let after = memory_in_use(&instance, physical.raw());
+                 // SAFETY: nothing used the set; destroying the pool frees it.
 diff --git a/crates/metal2vulkan-runtime/src/tests/memory.rs b/crates/metal2vulkan-runtime/src/tests/memory.rs
 index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201d3203667 100644
 --- a/crates/metal2vulkan-runtime/src/tests/memory.rs
@@ -1316,3 +1684,446 @@ index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201
  #[test]
  fn a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them() {
      let fill = |fill: Option<(u64, u64)>, copies: &[(u64, u64)]| Plan {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..e8e48cc065fa257eb94942d55cc325bbf3bfab2a 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -282,6 +282,9 @@ pub(crate) struct TextureInner {
+     /// mapping and range, and the view once a draw read through it, which its second element
+     /// names.
+     shadow: Option<ShadowView>,
++    /// Shadow view and set-2 slot past [`TEXTURES`] for this texture's alpha plane when a draw
++    /// reads an `RGB10A8_2P_XR10` attachment's alpha without `VK_EXT_attachment_feedback_loop_layout`.
++    plane_shadow: Mutex<Option<(vk::ImageView, u32)>>,
+     /// Its run of set 1's level elements ([`TextureObject::hold_levels`]), once a dispatch or a
+     /// draw bound it to a slot written or read at a level other than the constant 0, and given
+     /// back with it.
+@@ -1492,6 +1495,13 @@ impl Drop for TextureInner {
+         if let Some(view) = shadow {
+             core.pool.release(core, Free::ShadowView(view));
+         }
++        let plane_shadow = (self.plane_shadow.get_mut())
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .take();
++        if let Some((view, slot)) = plane_shadow {
++            core.pool.release(core, Free::PlaneShadowSlot(slot));
++            core.pool.release(core, Free::ShadowView(view));
++        }
+         // Its run's elements go null before its views go.
+         let levels = (self.levels.get_mut())
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+@@ -2097,6 +2107,7 @@ impl Device {
+             emulation: plan.emulation,
+             attachments: Mutex::default(),
+             shadow: None,
++            plane_shadow: Mutex::new(None),
+             levels: Mutex::new(None),
+             two_plane: false,
+             normalized_color,
+@@ -2587,6 +2598,7 @@ impl Device {
+             emulation: plan.emulation,
+             attachments: Mutex::default(),
+             shadow,
++            plane_shadow: Mutex::new(None),
+             levels: Mutex::new(None),
+             two_plane,
+             normalized_color,
+@@ -2914,6 +2926,9 @@ impl Plan {
+         let looped = render && self.plane_loop;
+         let sampled = self.read || looped;
+         let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
++        if render && !looped {
++            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
++        }
+         if sampled {
+             usage |= vk::ImageUsageFlags::SAMPLED;
+         }
+@@ -4420,6 +4435,19 @@ fn second_plane(
+     let (image, backing, bytes, sampled, _) =
+         unsafe { make(core, d, shape, plan, bind) }.map_err(|unmade| unmade.error(d))?;
+     core.counters.rise(Gauge::Textures);
++    let alpha_d = TextureDescriptor {
++        pixel_format: PixelFormat::R8Unorm,
++        ..*d
++    };
++    let shadowing = (plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
++        && !core.feedback_loop
++        && plan.shadow_offered(core, shape))
++    .then(|| {
++        Box::new(Shadowing {
++            made: (alpha_d, *shape, plan.shadow()),
++            shadow: Mutex::new(None),
++        })
++    });
+     let plane = Arc::new(Image {
+         core: Arc::clone(core),
+         image,
+@@ -4429,7 +4457,7 @@ fn second_plane(
+         storage: None,
+         home: plan.home,
+         attachment_reads: false,
+-        shadowing: None,
++        shadowing,
+         shadow: false,
+         resolving: None,
+         aspects: plan.aspects,
+@@ -5273,7 +5301,8 @@ impl TextureInner {
+     /// renders as an attachment of its own; `None` for any other texture.
+     pub(crate) fn alpha_plane(&self) -> Option<&Texture> {
+         let second = formats::second_plane(self.descriptor.pixel_format).is_some();
+-        (self.planes.as_ref())
++        let root = self.view.as_ref().map_or(self, |view| &view.parent);
++        (root.planes.as_ref())
+             .filter(|_| second)
+             .map(|planes| &planes.plane)
+     }
+@@ -6020,8 +6049,10 @@ impl Texture {
+         // does not make.
+         let reaches = plan.read || plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+         let second = formats::second_plane(pixel_format).is_some();
+-        let own_plane = second && pixel_format == p.pixel_format && inner.imaged().plane.is_some();
+-        if (second || inner.imaged().plane.is_some()) && reaches && !own_plane {
++        let surface_alpha = inner.alpha_plane().map(|t| t.inner.imaged().as_ref());
++        let plane_image = inner.imaged().plane.as_deref().or(surface_alpha);
++        let own_plane = second && pixel_format == p.pixel_format && plane_image.is_some();
++        if (second || plane_image.is_some()) && reaches && !own_plane {
+             return gap(TextureViewKind::SecondPlane);
+         }
+         plane_read(&d, &plan)?;
+@@ -6126,13 +6157,9 @@ impl Texture {
+         ));
+         // Where shaders read it over a second plane, its element of set 2: a view of the plane of
+         // its levels and slices, through the plane's own mapping, as the texture's element is.
+-        let planes = inner
+-            .imaged()
+-            .plane
+-            .as_ref()
+-            .filter(|_| own_plane && plan.read);
++        let planes = plane_image.filter(|_| own_plane && plan.read);
+         let plane = planes.zip(plan.second_of(&d).and_then(|second| second.sampled));
+-        let plane_view = |(plane, (components, aspect)): (&Arc<Image>, _)| {
++        let plane_view = |(plane, (components, aspect)): (&Image, _)| {
+             // SAFETY: the plane is bound, of its format, with the sampled usage where shaders read
+             // the texture, and holds the texture's levels and layers, the view's among them.
+             let view = unsafe {
+@@ -6244,6 +6271,7 @@ impl Texture {
+             emulation: plan.emulation,
+             attachments: Mutex::default(),
+             shadow,
++            plane_shadow: Mutex::new(None),
+             levels: Mutex::new(None),
+             two_plane,
+             normalized_color,
+@@ -6930,6 +6958,84 @@ pub(crate) trait TextureObject {
+             .map(|shadowing| shadowing.made.2.format)
+     }
+ 
++    /// Its alpha plane's shadow image and set-2 shadow slot (past `TEXTURES`), lazily created on
++    /// devices without `VK_EXT_attachment_feedback_loop_layout`.
++    fn plane_shadow(&self) -> Result<Option<(vk::Image, u32)>, Error> {
++        let object = self.object();
++        let Some((_, components)) = formats::second_plane(object.descriptor.pixel_format) else {
++            return Ok(None);
++        };
++        let plane_image = object
++            .alpha_plane()
++            .map(|t| t.inner.imaged().as_ref())
++            .or_else(|| object.imaged().plane.as_deref());
++        let Some(plane_image) = plane_image else {
++            return Ok(None);
++        };
++        let Some(shadow) = plane_image.shadow()? else {
++            return Ok(None);
++        };
++        let mut entry = lock(&object.plane_shadow);
++        if let Some((_, slot)) = *entry {
++            return Ok(Some((shadow, slot)));
++        }
++        let core = &object.core;
++        let d = &object.descriptor;
++        let [base_level, base_layer] = TextureInner::base(object);
++        let range = vk::ImageSubresourceRange {
++            aspect_mask: vk::ImageAspectFlags::COLOR,
++            base_mip_level: base_level,
++            level_count: d.mipmap_level_count,
++            base_array_layer: base_layer,
++            layer_count: slices(d),
++        };
++        // SAFETY: `shadow` is bound, of `plane_image.format` with `SAMPLED` usage, holding `range`.
++        let view = unsafe {
++            image_view(
++                core,
++                shadow,
++                vk::ImageViewType::TYPE_2D,
++                plane_image.format,
++                components.into(),
++                range,
++                None,
++            )
++        }?;
++        // SAFETY: `view` lives until `Free::PlaneShadowSlot` vacates the slot before `Free::ShadowView`.
++        match unsafe { core.arrays.place_plane_shadow(&core.device, &core.counters, view) } {
++            Ok(Some(slot)) => {
++                *entry = Some((view, slot));
++                Ok(Some((shadow, slot)))
++            }
++            Ok(None) => {
++                unsafe { core.device.destroy_image_view(view, None) };
++                Ok(None)
++            }
++            Err(error) => {
++                unsafe { core.device.destroy_image_view(view, None) };
++                Err(error)
++            }
++        }
++    }
++
++    /// The set-2 shadow slot assigned by [`plane_shadow`](Self::plane_shadow), if any.
++    fn plane_shadow_index(&self) -> Option<u32> {
++        lock(&self.object().plane_shadow).map(|(_, slot)| slot)
++    }
++
++    /// The format its alpha plane's shadow is made in; `None` if it has no shadow.
++    fn plane_shadow_format(&self) -> Option<vk::Format> {
++        let object = self.object();
++        let plane_image = object
++            .alpha_plane()
++            .map(|t| t.inner.imaged().as_ref())
++            .or_else(|| object.imaged().plane.as_deref())?;
++        plane_image
++            .shadowing
++            .as_ref()
++            .map(|shadowing| shadowing.made.2.format)
++    }
++
+     /// What a draw reads of its image through it (`crate::shadow`): with `own_pixel`, the draw's
+     /// scissor (per axis `[first, end)`), the rectangle a fragment function that reads only at its
+     /// own pixel reads of its first level and layer; else every level and layer it reaches.
+@@ -9030,6 +9136,7 @@ impl Device {
+             emulation: FormatEmulation::Direct,
+             attachments: Mutex::default(),
+             shadow: None,
++            plane_shadow: Mutex::new(None),
+             levels: Mutex::new(None),
+             two_plane: false,
+             normalized_color,
+@@ -9337,6 +9444,7 @@ impl Device {
+             emulation: plan.emulation,
+             attachments: Mutex::default(),
+             shadow,
++            plane_shadow: Mutex::new(None),
+             levels: Mutex::new(None),
+             two_plane: false,
+             normalized_color,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index d7e51033c8ddd41330ad71dea4641ce2750312bc..0b1a25faf37a93119c138235507385a076be5486 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2423;
++pub const SEMANTICS_VERSION: u32 = 2424;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index 5e8a7a5ad142192542c45982b8524ace3c4eb94f..937ff12215454b42380c9d1cb6fcce49098f6857 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -286,9 +286,12 @@ fn extended_unorm_read(
+         let refused = Unsupported::format_use(FormatCause::TwoPlaneAlphaRead);
+         return Err(refused.at_attachment(Attachment::Color(color)).into());
+     }
+-    let looped = VkFeature::AttachmentFeedbackLoopLayout;
+-    if plane && !cx.profile.fields().enabled.features.contains(&looped) {
+-        let refused = Unsupported::needs(Feature::FramebufferFetch, Capability::Feature(looped));
++    if plane && !cx.profile.second_planes() {
++        let need = cx
++            .profile
++            .second_plane_limit()
++            .unwrap_or(Capability::Feature(VkFeature::AttachmentFeedbackLoopLayout));
++        let refused = Unsupported::needs(Feature::FramebufferFetch, need);
+         return Err(refused.at_attachment(Attachment::Color(color)).into());
+     }
+     cx.precision.insert(PrecisionNote::ExtendedRangeFetch);
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index 53a158722bc870a00f5f3822e748da7273d26cdf..f0bfc3b46cbccfc5b70ac9d346f5eeecc2ea8b7b 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -85,9 +85,10 @@ pub(super) fn plan(
+         }
+         cx.precision.extend(notes(e.pixel_format, &b));
+     }
++    let dual_src = cx.profile.fields().fragment.dual_src_blend;
+     let sp = &mut cx.families.stage_io;
+     sp.interface.extended_unorm_colors.insert(color, e);
+-    sp.extended_unorm.insert(color, e);
++    sp.extended_unorm.insert(color, (e, dual_src));
+     Ok(Some(IoType {
+         numeric: IoNumeric::Float,
+         components: 4,
+@@ -102,6 +103,7 @@ pub(super) fn encode(
+     e: ExtendedUnormColor,
+     f: Form,
+     x: Value,
++    dual_src: bool,
+ ) -> BResult<Value> {
+     let four = e.pixel_format == PixelFormat::BGRA10XR;
+     let (scale, max, offset) = extended_unorm_field(four);
+@@ -161,6 +163,20 @@ pub(super) fn encode(
+             }
+         };
+     }
++    if blended
++        && !dual_src
++        && matches!(
++            e.blend,
++            Some(b)
++                if !matches!(b.rgb_operation, BlendOperation::Min | BlendOperation::Max)
++                    && matches!(
++                        b.destination_rgb,
++                        BlendFactor::SourceAlpha | BlendFactor::OneMinusSourceAlpha
++                    )
++        )
++    {
++        return fb.vector_shuffle(fractions, v, &[0, 1, 2, 7]);
++    }
+     let one = per_lane_f(fb, [1.0; 4])?;
+     fb.vector_shuffle(fractions, one, &[0, 1, 2, 7])
+ }
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index 60005d6d89564f2b413c891ec3010422f256547b..dc3efe42781416035690ac5bbf1663987a14ecde 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -431,7 +431,7 @@ pub struct StageIoPlan {
+     /// The `BGR10_XR` and `BGRA10_XR` attachments whose `float` or `half` output each return
+     /// stores as the codes' fractions, or the corrected source of their blend
+     /// (`extended_unorm_color::encode`).
+-    pub extended_unorm: BTreeMap<u32, crate::pipeline::lower_inputs::ExtendedUnormColor>,
++    pub extended_unorm: BTreeMap<u32, (crate::pipeline::lower_inputs::ExtendedUnormColor, bool)>,
+     /// The word attachments whose `float` or `half` output each return stores as the word Metal
+     /// stores (`word_color::encode`), with each word's layout.
+     pub words_written: BTreeMap<u32, crate::metal::format::WordAttachment>,
+@@ -2429,7 +2429,9 @@ fn output_part(
+         ) {
+             (Some(w), _, _) => word_color::encode(fb, w, (o.link.form, part))?,
+             (None, Some(e), _) => extended_color::encode(fb, e, o.link.form, part)?,
+-            (None, None, Some(e)) => extended_unorm_color::encode(fb, e, o.link.form, part)?,
++            (None, None, Some((e, dual_src))) => {
++                extended_unorm_color::encode(fb, e, o.link.form, part, dual_src)?
++            }
+             (None, None, None) => color_write::round(cx, fb, color, o.link.form, part)?,
+         },
+         None => part,
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+index 422325999c73cb9b265c82d70b9346b59225380d..f2a5bba9d810d09045ce4e15b93f6455326bafde 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+@@ -158,7 +158,7 @@ pub(crate) fn folds(pf: PixelFormat, f: BlendFactor) -> bool {
+ 
+ /// Where Vulkan reads Metal's destination factor `f` of the color (`alpha` false) or alpha
+ /// terms at an attachment of `pf`; `None` where it does not.
+-fn read(pf: PixelFormat, f: BlendFactor, alpha: bool) -> Option<Read> {
++fn read(pf: PixelFormat, f: BlendFactor, alpha: bool, dual_src: bool) -> Option<Read> {
+     use vk::BlendFactor as V;
+     use BlendFactor as F;
+     // The color plane reads the source's alpha from the first output's alpha lane, and no
+@@ -175,6 +175,11 @@ fn read(pf: PixelFormat, f: BlendFactor, alpha: bool) -> Option<Read> {
+     Some(match f {
+         F::Zero => Read::Constant(V::ZERO),
+         F::One => Read::Constant(V::ONE),
++        // Without `dualSrcBlend`, `BGR10_XR` (no alpha channel) puts the clamped source alpha in
++        // the first output's alpha lane and reads it via `SRC_ALPHA` / `ONE_MINUS_SRC_ALPHA`,
++        // matching `RGB10A8_2P_XR10`'s color plane.
++        F::SourceAlpha if !four(pf) && !dual_src => Read::Alpha(false),
++        F::OneMinusSourceAlpha if !four(pf) && !dual_src => Read::Alpha(true),
+         F::SourceAlpha => Read::Synthesized(true, false),
+         F::OneMinusSourceAlpha => Read::Synthesized(true, true),
+         // An alpha term's source color factor is the source's alpha.
+@@ -218,7 +223,11 @@ fn weighs(op: BlendOperation) -> bool {
+ /// Where Vulkan reads the destination factors of Metal's blend `b` at an attachment of `pf`,
+ /// the color term's and `BGRA10_XR`'s alpha term's (a term whose operation takes no factor reads
+ /// none: one), and Vulkan's operations; `None` where the blend is not covered (the module docs).
+-fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::BlendOp; 2])> {
++fn reads(
++    pf: PixelFormat,
++    b: &ExtendedUnormBlend,
++    dual_src: bool,
++) -> Option<([Read; 2], [vk::BlendOp; 2])> {
+     let rgb_op = operation(b.rgb_operation)?;
+     // `BGR10_XR` stores no alpha: its alpha terms are not Metal's to blend.
+     let alpha_op = match four(pf) {
+@@ -237,7 +246,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
+         if !folds(pf, src) {
+             return None;
+         }
+-        out[i] = read(pf, dst, alpha)?;
++        out[i] = read(pf, dst, alpha, dual_src)?;
+     }
+     Some((out, [rgb_op, alpha_op]))
+ }
+@@ -245,7 +254,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
+ /// Whether link blends an attachment of `pf` under Metal's blend `b` (the module docs): its
+ /// factors and operations are covered. A blend a device lacks the features for is not told apart.
+ pub(crate) fn covered(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
+-    reads(pf, b).is_some()
++    reads(pf, b, true).is_some()
+ }
+ 
+ /// The value of `X`, the source term the function writes ([`window_holds`]), of Metal's source
+@@ -355,8 +364,10 @@ pub(crate) fn extended_blend(
+         return Err(refused());
+     }
+     let b = ExtendedUnormBlend::of(a);
+-    let (reads, [rgb_op, alpha_op]) = reads(pf, &b).ok_or_else(refused)?;
++    let dual_src = p.fields().fragment.dual_src_blend;
++    let (reads, [rgb_op, alpha_op]) = reads(pf, &b, dual_src).ok_or_else(refused)?;
+     let synthesized = reads.iter().any(|r| matches!(r, Read::Synthesized(..)));
++    let alpha_lane_used = reads.iter().any(|r| matches!(r, Read::Alpha(..)));
+     let factor = |r: Read| match r {
+         Read::Constant(v) => v,
+         Read::Synthesized(false, false) => V::SRC1_COLOR,
+@@ -367,20 +378,20 @@ pub(crate) fn extended_blend(
+         Read::Alpha(true) => V::ONE_MINUS_SRC_ALPHA,
+     };
+     // The color plane's two alpha bits blend to zeros, as Metal writes them, whatever the first
+-    // output's alpha lane holds.
+-    let src_alpha = match planes(pf) {
+-        true => V::ZERO,
+-        false => V::ONE,
++    // output's alpha lane holds. For `BGR10_XR` reading clamped source alpha from the first
++    // output's alpha lane without `dualSrcBlend`, preserve the destination's alpha bits (1.0).
++    let (src_alpha, dst_alpha) = match (planes(pf), four(pf), alpha_lane_used) {
++        (true, _, _) => (V::ZERO, V::ZERO),
++        (false, true, _) => (V::ONE, factor(reads[1])),
++        (false, false, true) => (V::ZERO, V::ONE),
++        (false, false, false) => (V::ONE, V::ZERO),
+     };
+     let state = BlendState {
+         src_color: V::ONE,
+         dst_color: factor(reads[0]),
+         color_op: rgb_op,
+         src_alpha,
+-        dst_alpha: match four(pf) {
+-            true => factor(reads[1]),
+-            false => V::ZERO,
+-        },
++        dst_alpha,
+         alpha_op,
+     };
+     if state.reads_second_output() && !p.fields().fragment.dual_src_blend {
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+index 451c00c5c27651fa85a4c6020b3c8a63e1a61c95..1808665c4f620c6c36bd754610050b8e410a3d76 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+@@ -122,7 +122,7 @@ fn every_factor_pair_and_operation_is_classified_at_the_corners() {
+                         let refused = op == BlendOperation::ReverseSubtract
+                             || (op != BlendOperation::Min
+                                 && op != BlendOperation::Max
+-                                && (!folds(pf, src) || read(pf, dst, false).is_none()));
++                                && (!folds(pf, src) || read(pf, dst, false, true).is_none()));
+                         assert!(refused, "{what}: uncovered");
+                         counted[0] += 1;
+                         continue;
